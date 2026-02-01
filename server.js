@@ -3,8 +3,12 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 require('dotenv').config();
 
+// Import Firebase authentication
+const { verifyFirebaseToken, optionalAuth, syncUserWithDatabase } = require('./config/firebase');
+
 const app = express();
 const PORT = process.env.PORT || 3001;
+const DEFAULT_POINTS_PER_QUESTION = 5;
 
 // Middleware
 // Configure CORS for development and production
@@ -38,6 +42,41 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 app.use(express.json());
+
+const applyQuizOutcomeToUser = async (user, { score, correctAnswers, totalPoints }) => {
+  user.totalQuizzes += 1;
+  user.totalCorrect += correctAnswers;
+  user.totalPointsEarned += totalPoints;
+
+  if (user.totalQuizzes > 0) {
+    user.averageScore = Math.round(((user.averageScore * (user.totalQuizzes - 1)) + score) / user.totalQuizzes);
+    user.averagePoints = Math.round(user.totalPointsEarned / user.totalQuizzes);
+  } else {
+    user.averageScore = score;
+    user.averagePoints = totalPoints;
+  }
+
+  user.lastQuizDate = new Date();
+  await user.save();
+};
+
+const computeSessionDurationSeconds = (progressEntries) => {
+  if (!progressEntries || progressEntries.length === 0) {
+    return 0;
+  }
+
+  const timestamps = progressEntries
+    .map(entry => entry.answeredAt ? entry.answeredAt.getTime() : null)
+    .filter((value) => typeof value === 'number');
+
+  if (timestamps.length === 0) {
+    return 0;
+  }
+
+  const minTime = Math.min(...timestamps);
+  const maxTime = Math.max(...timestamps);
+  return Math.round((maxTime - minTime) / 1000);
+};
 
 // Utility functions for randomization
 function shuffleArray(array) {
@@ -73,8 +112,21 @@ mongoose.connect(process.env.MONGODB_URI, {
   useNewUrlParser: true,
   useUnifiedTopology: true,
 })
-.then(() => console.log('Connected to MongoDB'))
-.catch(err => console.error('MongoDB connection error:', err));
+  .then(async () => {
+    console.log('Connected to MongoDB');
+    try {
+      // Drop the problematic legacy auth index if it exists (from previous auth system)
+      // This causes duplicate key errors because null values are indexed as unique
+      await mongoose.connection.collection('users').dropIndex('clerkId_1');
+      console.log('Successfully dropped legacy previous auth system index');
+    } catch (e) {
+      // Ignore error if index doesn't exist (code 27)
+      if (e.code !== 27) {
+        console.log('Note: Could not drop previous auth system index (might not exist or already dropped):', e.message);
+      }
+    }
+  })
+  .catch(err => console.error('MongoDB connection error:', err));
 
 // Routes
 // More specific routes must come before generic routes
@@ -115,7 +167,7 @@ app.get('/api/questions/services', async (req, res) => {
 app.get('/api/questions', async (req, res) => {
   try {
     const Question = require('./models/Question');
-    const { service } = req.query;
+    const { service, limit } = req.query;
 
     let query = {};
     if (service && service !== 'all') {
@@ -129,9 +181,19 @@ app.get('/api/questions', async (req, res) => {
       return res.json([]);
     }
 
-    // Shuffle all questions and take only 20
+    // Parse limit parameter (default to 20, allow up to 65 for full exam)
+    // Express query params are always strings, so we need to parse them
+    let questionLimit = 20; // default
+    if (limit !== undefined && limit !== null) {
+      const limitNum = parseInt(String(limit), 10);
+      if (!isNaN(limitNum) && limitNum > 0) {
+        questionLimit = Math.min(limitNum, 65);
+      }
+    }
+
+    // Shuffle all questions and take the specified limit
     const shuffledQuestions = shuffleArray(allQuestions);
-    const selectedQuestions = shuffledQuestions.slice(0, Math.min(20, shuffledQuestions.length));
+    const selectedQuestions = shuffledQuestions.slice(0, Math.min(questionLimit, shuffledQuestions.length));
 
     // Randomize answer choices for each selected question
     const randomizedQuestions = selectedQuestions.map(question => {
@@ -160,42 +222,58 @@ app.get('/api/questions/:id', async (req, res) => {
 
 
 // User routes
-app.post('/api/users', async (req, res) => {
+// Sync user endpoint - creates or updates user from Firebase auth
+// Sync user endpoint - creates or updates user from Firebase auth
+app.post('/api/users/sync', verifyFirebaseToken, async (req, res) => {
   try {
     const User = require('./models/User');
-    const { clerkId, email, firstName, lastName, profileImage } = req.body;
+    const { firebaseUid, email, name, profileImage } = req.body;
 
-    let user = await User.findOne({ clerkId });
+    // Use findOneAndUpdate with upsert to handle race conditions
+    const update = {
+      $set: {},
+      $setOnInsert: { firebaseUid }
+    };
 
-    if (user) {
-      // Update existing user
-      user.email = email;
-      user.firstName = firstName;
-      user.lastName = lastName;
-      user.profileImage = profileImage;
-      await user.save();
-    } else {
-      // Create new user
-      user = new User({
-        clerkId,
-        email,
-        firstName,
-        lastName,
-        profileImage
-      });
-      await user.save();
+    if (email) update.$set.email = email;
+    if (name) update.$set.name = name;
+    if (profileImage) update.$set.profileImage = profileImage;
+
+    // Default name for new users if not provided
+    if (!name && email) {
+      update.$setOnInsert.name = email.split('@')[0];
     }
+
+    const user = await User.findOneAndUpdate(
+      { firebaseUid },
+      update,
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
 
     res.json(user);
   } catch (error) {
+    console.error('Error syncing user:', error);
+    // Handle duplicate key error (race condition) by fetching the existing user
+    if (error.code === 11000) {
+      try {
+        const User = require('./models/User');
+        const existingUser = await User.findOne({ firebaseUid });
+        if (existingUser) {
+          return res.json(existingUser);
+        }
+      } catch (innerError) {
+        console.error('Error recovering from duplicate key error:', innerError);
+      }
+    }
     res.status(500).json({ error: error.message });
   }
 });
 
-app.get('/api/users/:clerkId', async (req, res) => {
+// Get current user profile
+app.get('/api/users/profile', verifyFirebaseToken, async (req, res) => {
   try {
     const User = require('./models/User');
-    const user = await User.findOne({ clerkId: req.params.clerkId });
+    const user = await User.findOne({ firebaseUid: req.user.firebaseUid });
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
@@ -205,24 +283,69 @@ app.get('/api/users/:clerkId', async (req, res) => {
   }
 });
 
+// Update current user profile
+app.put('/api/users/profile', verifyFirebaseToken, async (req, res) => {
+  try {
+    const User = require('./models/User');
+    const { name } = req.body;
+
+    if (!name || typeof name !== 'string' || name.trim().length === 0) {
+      return res.status(400).json({ error: 'Name is required and must be a non-empty string' });
+    }
+
+    const user = await User.findOne({ firebaseUid: req.user.firebaseUid });
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Update user name
+    user.name = name.trim();
+    await user.save();
+
+    // Also update Firebase display name if available
+    try {
+      const admin = require('./config/firebase').admin;
+      await admin.auth().updateUser(req.user.firebaseUid, {
+        displayName: name.trim()
+      });
+    } catch (firebaseError) {
+      console.error('Error updating Firebase display name:', firebaseError);
+      // Continue even if Firebase update fails
+    }
+
+    res.json(user);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Quiz result routes
-app.post('/api/quiz-results', async (req, res) => {
+app.post('/api/quiz-results', verifyFirebaseToken, async (req, res) => {
   try {
     const QuizResult = require('./models/QuizResult');
     const User = require('./models/User');
+    const QuizProgress = require('./models/QuizProgress');
 
-    const { clerkId, service, totalQuestions, correctAnswers, score, totalPoints, maxPossiblePoints, pointsPerQuestion, timeTaken, answers } = req.body;
+    const { sessionId, service, totalQuestions, correctAnswers, score, totalPoints, maxPossiblePoints, pointsPerQuestion, timeTaken, answers, isPartial } = req.body;
 
-    // Find or create user
-    let user = await User.findOne({ clerkId });
+    // Find user by Firebase UID
+    let user = await User.findOne({ firebaseUid: req.user.firebaseUid });
     if (!user) {
-      return res.status(404).json({ error: 'User not found. Please sign up first.' });
+      return res.status(404).json({ error: 'User not found. Please sync your profile first.' });
+    }
+
+    if (sessionId) {
+      const existingResult = await QuizResult.findOne({ firebaseUid: req.user.firebaseUid, sessionId });
+      if (existingResult) {
+        return res.json(existingResult);
+      }
     }
 
     // Create quiz result
     const quizResult = new QuizResult({
       userId: user._id,
-      clerkId,
+      firebaseUid: req.user.firebaseUid,
+      sessionId,
       service,
       totalQuestions,
       correctAnswers,
@@ -231,19 +354,17 @@ app.post('/api/quiz-results', async (req, res) => {
       maxPossiblePoints,
       pointsPerQuestion,
       timeTaken,
-      answers
+      answers,
+      isPartial: isPartial || false
     });
 
     await quizResult.save();
 
-    // Update user stats
-    user.totalQuizzes += 1;
-    user.totalCorrect += correctAnswers;
-    user.totalPointsEarned += totalPoints;
-    user.averageScore = Math.round(((user.averageScore * (user.totalQuizzes - 1)) + score) / user.totalQuizzes);
-    user.averagePoints = Math.round(user.totalPointsEarned / user.totalQuizzes);
-    user.lastQuizDate = new Date();
-    await user.save();
+    await applyQuizOutcomeToUser(user, { score, correctAnswers, totalPoints });
+
+    if (sessionId) {
+      await QuizProgress.deleteMany({ firebaseUid: req.user.firebaseUid, sessionId });
+    }
 
     res.json(quizResult);
   } catch (error) {
@@ -251,12 +372,13 @@ app.post('/api/quiz-results', async (req, res) => {
   }
 });
 
-app.get('/api/quiz-results/:clerkId', async (req, res) => {
+// Get user's quiz results
+app.get('/api/quiz-results', verifyFirebaseToken, async (req, res) => {
   try {
     const QuizResult = require('./models/QuizResult');
-    const results = await QuizResult.find({ clerkId: req.params.clerkId })
+    const results = await QuizResult.find({ firebaseUid: req.user.firebaseUid })
       .sort({ completedAt: -1 })
-      .populate('userId', 'firstName lastName email')
+      .populate('userId', 'name email')
       .limit(10);
 
     res.json(results);
@@ -265,12 +387,157 @@ app.get('/api/quiz-results/:clerkId', async (req, res) => {
   }
 });
 
-app.get('/api/quiz-results/:clerkId/stats', async (req, res) => {
+// Save individual question progress (auto-save)
+app.post('/api/quiz-progress', verifyFirebaseToken, async (req, res) => {
+  try {
+    const QuizProgress = require('./models/QuizProgress');
+    const User = require('./models/User');
+
+    const { sessionId, service, questionId, questionIndex, selectedAnswer, isCorrect } = req.body;
+
+    // Find user by Firebase UID
+    let user = await User.findOne({ firebaseUid: req.user.firebaseUid });
+    if (!user) {
+      return res.status(404).json({ error: 'User not found. Please sync your profile first.' });
+    }
+
+    // Check if this question was already answered in this session
+    const existingProgress = await QuizProgress.findOne({
+      sessionId,
+      questionIndex
+    });
+
+    if (existingProgress) {
+      // Update existing answer
+      existingProgress.selectedAnswer = selectedAnswer;
+      existingProgress.isCorrect = isCorrect;
+      existingProgress.answeredAt = new Date();
+      await existingProgress.save();
+      res.json({ updated: true, progress: existingProgress });
+    } else {
+      // Create new progress entry
+      const progress = new QuizProgress({
+        userId: user._id,
+        firebaseUid: req.user.firebaseUid,
+        sessionId,
+        service,
+        questionId,
+        questionIndex,
+        selectedAnswer,
+        isCorrect,
+        answeredAt: new Date()
+      });
+
+      await progress.save();
+      res.json({ created: true, progress });
+    }
+  } catch (error) {
+    console.error('Error saving quiz progress:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get quiz progress for a session
+app.get('/api/quiz-progress/:sessionId', verifyFirebaseToken, async (req, res) => {
+  try {
+    const QuizProgress = require('./models/QuizProgress');
+    const { sessionId } = req.params;
+
+    const progress = await QuizProgress.find({
+      firebaseUid: req.user.firebaseUid,
+      sessionId
+    }).sort({ questionIndex: 1 });
+
+    res.json(progress);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Finalize quiz session without completing the quiz manually
+app.post('/api/quiz-progress/:sessionId/finalize', verifyFirebaseToken, async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const QuizProgress = require('./models/QuizProgress');
+    const QuizResult = require('./models/QuizResult');
+    const User = require('./models/User');
+
+    if (!sessionId) {
+      return res.status(400).json({ error: 'Session ID is required' });
+    }
+
+    const user = await User.findOne({ firebaseUid: req.user.firebaseUid });
+    if (!user) {
+      return res.status(404).json({ error: 'User not found. Please sync your profile first.' });
+    }
+
+    const existingResult = await QuizResult.findOne({ firebaseUid: req.user.firebaseUid, sessionId });
+    if (existingResult) {
+      console.log('[FINALIZE] Already finalized for session:', sessionId);
+      await QuizProgress.deleteMany({ firebaseUid: req.user.firebaseUid, sessionId });
+      return res.json({ alreadyFinalized: true, quizResult: existingResult });
+    }
+
+    const progressEntries = await QuizProgress.find({
+      firebaseUid: req.user.firebaseUid,
+      sessionId
+    }).sort({ questionIndex: 1 });
+
+    if (progressEntries.length === 0) {
+      return res.status(404).json({ error: 'No progress found for this session' });
+    }
+
+    const correctAnswers = progressEntries.filter(entry => entry.isCorrect).length;
+    const totalQuestions = progressEntries.length;
+    const pointsPerQuestion = DEFAULT_POINTS_PER_QUESTION;
+    const totalPoints = correctAnswers * pointsPerQuestion;
+    const maxPossiblePoints = totalQuestions * pointsPerQuestion;
+    const score = totalQuestions > 0 ? Math.round((correctAnswers / totalQuestions) * 100) : 0;
+    const timeTaken = computeSessionDurationSeconds(progressEntries);
+
+    const answers = progressEntries.map(entry => ({
+      questionId: entry.questionId,
+      selectedAnswer: entry.selectedAnswer,
+      isCorrect: entry.isCorrect,
+      timeTaken: 0
+    }));
+
+    const quizResult = new QuizResult({
+      userId: user._id,
+      firebaseUid: req.user.firebaseUid,
+      sessionId,
+      service: progressEntries[0]?.service || 'all',
+      totalQuestions,
+      correctAnswers,
+      score,
+      totalPoints,
+      maxPossiblePoints,
+      pointsPerQuestion,
+      timeTaken,
+      answers,
+      isPartial: true
+    });
+
+    await quizResult.save();
+
+    await applyQuizOutcomeToUser(user, { score, correctAnswers, totalPoints });
+
+    await QuizProgress.deleteMany({ firebaseUid: req.user.firebaseUid, sessionId });
+
+    res.json({ created: true, quizResult });
+  } catch (error) {
+    console.error('Error finalizing quiz session:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get user's quiz statistics
+app.get('/api/quiz-results/stats', verifyFirebaseToken, async (req, res) => {
   try {
     const QuizResult = require('./models/QuizResult');
     const User = require('./models/User');
 
-    const user = await User.findOne({ clerkId: req.params.clerkId });
+    const user = await User.findOne({ firebaseUid: req.user.firebaseUid });
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
@@ -290,7 +557,7 @@ app.get('/api/quiz-results/:clerkId/stats', async (req, res) => {
   }
 });
 
-// Admin middleware (simple token check)
+// Admin middleware - simple password token check (separate from user auth)
 const requireAdmin = (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -298,7 +565,7 @@ const requireAdmin = (req, res, next) => {
   }
 
   const token = authHeader.substring(7);
-  // Simple token validation - in production use proper JWT
+  // Simple token validation - admin panel uses its own auth
   if (!token.startsWith('admin-token-')) {
     return res.status(401).json({ error: 'Invalid admin token' });
   }
@@ -306,18 +573,17 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
-// Admin authentication
+// Admin authentication - simple password check
 app.post('/api/admin/login', (req, res) => {
   try {
     const { password } = req.body;
 
     if (password === process.env.ADMIN_PASSWORD) {
-      // In a real app, you'd use JWT tokens or sessions
-      // For simplicity, we'll use a session-based approach
+      // Simple token for admin panel access
       res.json({
         success: true,
         message: 'Admin authenticated successfully',
-        token: 'admin-token-' + Date.now() // Simple token for demo
+        token: 'admin-token-' + Date.now()
       });
     } else {
       res.status(401).json({
@@ -411,8 +677,7 @@ app.get('/api/admin/users/:userId/stats', requireAdmin, async (req, res) => {
     res.json({
       user: {
         _id: user._id,
-        firstName: user.firstName,
-        lastName: user.lastName,
+        name: user.name,
         email: user.email,
         totalQuizzes: user.totalQuizzes,
         averageScore: user.averageScore
@@ -425,7 +690,8 @@ app.get('/api/admin/users/:userId/stats', requireAdmin, async (req, res) => {
         score: quiz.score,
         totalQuestions: quiz.totalQuestions,
         correctAnswers: quiz.correctAnswers,
-        completedAt: quiz.completedAt
+        completedAt: quiz.completedAt,
+        isPartial: quiz.isPartial || false
       })) // Last 10 quizzes
     });
 
@@ -593,7 +859,7 @@ app.get('/api/admin/dashboard/stats', requireAdmin, async (req, res) => {
     });
 
     const servicesByPopularity = Object.entries(serviceAttempts)
-      .sort(([,a], [,b]) => b - a)
+      .sort(([, a], [, b]) => b - a)
       .map(([service, attempts]) => ({ service, attempts }));
 
     const mostPopularService = servicesByPopularity.length > 0 ? servicesByPopularity[0].service : 'None';
@@ -615,18 +881,17 @@ app.get('/api/admin/dashboard/stats', requireAdmin, async (req, res) => {
   }
 });
 
-// Admin authentication
+// Admin authentication - simple password check
 app.post('/api/admin/login', (req, res) => {
   try {
     const { password } = req.body;
 
     if (password === process.env.ADMIN_PASSWORD) {
-      // In a real app, you'd use JWT tokens or sessions
-      // For simplicity, we'll use a session-based approach
+      // Simple token for admin panel access
       res.json({
         success: true,
         message: 'Admin authenticated successfully',
-        token: 'admin-token-' + Date.now() // Simple token for demo
+        token: 'admin-token-' + Date.now()
       });
     } else {
       res.status(401).json({
@@ -981,13 +1246,12 @@ app.get('/api/admin/rankings', requireAdmin, async (req, res) => {
     }
 
     // Get users with their quiz statistics
-    const users = await User.find(userQuery).select('_id clerkId firstName lastName email class totalQuizzes averageScore totalPointsEarned');
+    const users = await User.find(userQuery).select('_id firebaseUid name email class totalQuizzes averageScore totalPointsEarned');
 
     // Calculate rankings based on different criteria
     const usersWithStats = users.map((user) => ({
       _id: user._id,
-      firstName: user.firstName,
-      lastName: user.lastName,
+      name: user.name,
       email: user.email,
       class: user.class,
       totalQuizzes: user.totalQuizzes || 0,
@@ -995,8 +1259,8 @@ app.get('/api/admin/rankings', requireAdmin, async (req, res) => {
       totalPointsEarned: user.totalPointsEarned || 0,
       // Calculate ranking score based on sort criteria
       rankingScore: sortBy === 'totalPoints' ? (user.totalPointsEarned || 0) :
-                   sortBy === 'averageScore' ? (user.averageScore || 0) :
-                   sortBy === 'totalQuizzes' ? (user.totalQuizzes || 0) : (user.totalPointsEarned || 0)
+        sortBy === 'averageScore' ? (user.averageScore || 0) :
+          sortBy === 'totalQuizzes' ? (user.totalQuizzes || 0) : (user.totalPointsEarned || 0)
     }));
 
     // Sort by ranking score (descending) with tiebreakers

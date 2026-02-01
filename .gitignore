@@ -11,6 +11,11 @@ yarn-error.log*
 .env.test.local
 .env.production.local
 
+# Firebase service account credentials 
+config/firebase-service-account.json
+firebase-service-account.json
+*firebase*adminsdk*.json
+
 # Logs
 logs
 *.log
@@ -41,6 +46,10 @@ jspm_packages/
 
 # Optional eslint cache
 .eslintcache
+
+# MongoDB data files
+mongodb_data/*
+!mongodb_data/.gitkeep
 
 # Optional REPL history
 .node_repl_history
@@ -108,3 +117,4 @@ tmp/
 temp/
 .cursor/rules/dbqueries.mdc
 .cursor/rules/hardcode.mdc
+.env.example

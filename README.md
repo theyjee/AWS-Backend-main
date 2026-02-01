@@ -2,7 +2,7 @@
 
 ## Overview
 
-This is the backend API for the Emraay AWS project, built with Node.js, Express, and MongoDB. It provides RESTful endpoints for the frontend application and admin panel, handling authentication via Clerk and data storage with MongoDB.
+This is the backend API for the Emraay AWS project, built with Node.js, Express, and MongoDB. It provides RESTful endpoints for the frontend application and admin panel, handling authentication via Firebase and data storage with MongoDB.
 
 ## Prerequisites
 
@@ -28,8 +28,7 @@ Create a `.env` file in the backend root directory with the following variables 
 - `NODE_ENV`: Environment mode (`development` or `production`)
 - `ADMIN_PASSWORD`: Password for admin panel access
 - `ALLOWED_ORIGINS`: Comma-separated list of allowed CORS origins (e.g., `your-frontend-domain.com,your-admin-domain.com`)
-- `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`: Clerk authentication publishable key
-- `CLERK_SECRET_KEY`: Clerk authentication secret key
+- `FIREBASE_SERVICE_ACCOUNT`: Firebase service account JSON for admin SDK authentication
 
 **Security Note**: Never commit the `.env` file to version control. Use deployment platform secrets/environment variables instead.
 
@@ -54,7 +53,7 @@ npm start
 ## API Endpoints
 
 API routes are organized in the `routes/` directory. Main endpoints include:
-- Authentication endpoints (via Clerk)
+- Authentication endpoints (via Firebase)
 - Data CRUD operations (defined in route files)
 
 Refer to the route files for detailed endpoint documentation.

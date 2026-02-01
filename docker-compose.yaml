@@ -1,0 +1,39 @@
+services:
+  backend:
+    build: .
+    container_name: backend
+    restart: always
+    env_file:
+      - .env
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.aws-backend.rule=Host(`aws-quiz.emraaysolutions.com`) && PathPrefix(`/api`)"
+      - "traefik.http.routers.aws-backend.entrypoints=websecure"
+      - "traefik.http.routers.aws-backend.tls=true"
+      - "traefik.http.routers.aws-backend.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.aws-backend.priority=100"
+      - "traefik.http.services.aws-backend.loadbalancer.server.port=3001"
+    networks:
+      - my_app_net
+      - traefik_proxy
+    depends_on:
+      - mongo
+  mongo:
+    image: mongo:7
+    container_name: mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - my_app_net
+
+
+networks:
+  my_app_net:
+    external: true
+  traefik_proxy:
+    external: true
+
+volumes:
+  mongo_data:
